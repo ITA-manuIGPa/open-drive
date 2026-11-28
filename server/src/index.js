@@ -1,192 +1,164 @@
 import express from 'express';
 import cors from 'cors';
 import multer from 'multer';
-import { PrismaClient } from '@prisma/client';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import fs from 'fs';
+import { PrismaClient } from '@prisma/client';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-const app = express();
 const prisma = new PrismaClient();
-const PORT = 3001;
+const app = express();
+const PORT = process.env.PORT || 5000;
 
 app.use(cors());
 app.use(express.json());
-app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
 
-// Assicurati che la cartella uploads esista
-const uploadDir = path.join(__dirname, '../uploads');
-if (!fs.existsSync(uploadDir)) {
-  fs.mkdirSync(uploadDir, { recursive: true });
+// Assicuriamoci che esista la cartella uploads
+const UPLOAD_DIR = path.join(process.cwd(), 'uploads');
+if (!fs.existsSync(UPLOAD_DIR)) {
+  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 }
 
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    cb(null, uploadDir);
-  },
-  filename: (req, file, cb) => {
-    const uniqueName = `${Date.now()}-${file.originalname}`;
-    cb(null, uniqueName);
+const upload = multer({ dest: UPLOAD_DIR });
+
+// Middleware per creare un utente di default se non esiste
+app.use(async (req, res, next) => {
+  try {
+    let user = await prisma.user.findFirst();
+    if (!user) {
+      user = await prisma.user.create({
+        data: { email: 'user@opendrive.com', name: 'Utente Principale' }
+      });
+    }
+    req.userId = user.id;
+    next();
+  } catch (err) {
+    console.error("Errore utente default:", err);
+    next();
   }
 });
-const upload = multer({ storage });
 
-async function getDemoUser() {
-  let user = await prisma.user.findFirst({ where: { email: 'demo@opendrive.com' } });
-  if (!user) {
-    user = await prisma.user.create({
-      data: { email: 'demo@opendrive.com', name: 'Demo User' }
-    });
-  }
-  return user;
-}
-
-// 1. GET Files (supporta filtro cestino e parentId)
+// 1. GET /api/files - Lista file e cartelle (con supporto parentId e ricerca)
 app.get('/api/files', async (req, res) => {
   try {
-    const user = await getDemoUser();
-    const { parentId, trash, shared } = req.query;
+    const { parentId, search } = req.query;
 
-    let where = { userId: user.id };
+    let where = { userId: req.userId };
 
-    if (trash === 'true') {
-      where.isDeleted = true;
+    if (search) {
+      where.name = { contains: search }; // SQLite è case-insensitive di default su LIKE
+    } else if (parentId === 'null' || parentId === '' || parentId === undefined) {
+      where.parentId = null;
     } else {
-      where.isDeleted = false;
-      if (shared === 'true') {
-        where.isShared = true;
-      } else {
-        where.parentId = parentId ? parentId : null;
-      }
+      where.parentId = parentId;
     }
 
     const files = await prisma.file.findMany({
       where,
       orderBy: [{ isFolder: 'desc' }, { name: 'asc' }]
     });
+
     res.json(files);
-  } catch (e) {
-    console.error(e);
-    res.status(500).json({ error: 'Failed to list files' });
+  } catch (error) {
+    console.error("Errore GET /api/files:", error);
+    res.status(500).json({ error: error.message });
   }
 });
 
-// 2. POST Create Folder
+// 2. POST /api/folders - Crea una nuova cartella
 app.post('/api/folders', async (req, res) => {
   try {
-    const user = await getDemoUser();
     const { name, parentId } = req.body;
-    if (!name) return res.status(400).json({ error: 'Name required' });
+    if (!name) return res.status(400).json({ error: "Nome cartella obbligatorio" });
+
     const folder = await prisma.file.create({
       data: {
         name,
         isFolder: true,
-        userId: user.id,
-        parentId: parentId || null
+        parentId: parentId || null,
+        userId: req.userId
       }
     });
-    res.status(201).json(folder);
-  } catch (e) {
-    console.error(e);
-    res.status(500).json({ error: 'Failed to create folder' });
+
+    res.json(folder);
+  } catch (error) {
+    console.error("Errore POST /api/folders:", error);
+    res.status(500).json({ error: error.message });
   }
 });
 
-// 3. POST Upload File
+// 3. POST /api/files/upload - Carica un file
 app.post('/api/files/upload', upload.single('file'), async (req, res) => {
   try {
-    const user = await getDemoUser();
-    const { parentId } = req.body;
-    if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
+    if (!req.file) return res.status(400).json({ error: "Nessun file caricato" });
 
-    const fileRecord = await prisma.file.create({
+    const { parentId } = req.body;
+    const { originalname, mimetype, size, path: filePath } = req.file;
+
+    const newFile = await prisma.file.create({
       data: {
-        name: req.file.originalname,
+        name: originalname,
         isFolder: false,
-        mimeType: req.file.mimetype,
-        size: req.file.size,
-        path: req.file.filename,
-        userId: user.id,
-        parentId: parentId || null
+        mimeType: mimetype,
+        size: size,
+        path: filePath,
+        parentId: parentId && parentId !== 'null' && parentId !== '' ? parentId : null,
+        userId: req.userId
       }
     });
-    res.status(201).json(fileRecord);
-  } catch (e) {
-    console.error(e);
-    res.status(500).json({ error: 'Failed to upload file' });
+
+    res.json(newFile);
+  } catch (error) {
+    console.error("Errore upload file:", error);
+    res.status(500).json({ error: error.message });
   }
 });
 
-// 4. GET Download File / Preview URL
+// 4. GET /api/files/:id/download - Scarica il file
 app.get('/api/files/:id/download', async (req, res) => {
   try {
     const file = await prisma.file.findUnique({ where: { id: req.params.id } });
-    if (!file || file.isFolder) return res.status(404).json({ error: 'File not found' });
-    const filePath = path.join(uploadDir, file.path);
-    res.download(filePath, file.name);
-  } catch (e) {
-    console.error(e);
-    res.status(500).json({ error: 'Failed to download file' });
-  }
-});
+    if (!file || file.isFolder) return res.status(404).json({ error: "File non trovato" });
 
-// 5. PATCH Move to Trash / Restore
-app.patch('/api/files/:id/trash', async (req, res) => {
-  try {
-    const { isDeleted } = req.body;
-    const file = await prisma.file.update({
-      where: { id: req.params.id },
-      data: { isDeleted: isDeleted !== undefined ? isDeleted : true }
-    });
-    res.json(file);
-  } catch (e) {
-    console.error(e);
-    res.status(500).json({ error: 'Failed to update trash status' });
-  }
-});
-
-// 6. DELETE Permanent Delete
-app.delete('/api/files/:id', async (req, res) => {
-  try {
-    const file = await prisma.file.findUnique({ where: { id: req.params.id } });
-    if (!file) return res.status(404).json({ error: 'Not found' });
-
-    if (!file.isFolder && file.path) {
-      try { fs.unlinkSync(path.join(uploadDir, file.path)); } catch {}
+    if (!fs.existsSync(file.path)) {
+      return res.status(404).json({ error: "File fisico non trovato sul server" });
     }
 
-    await prisma.file.delete({ where: { id: req.params.id } });
-    res.json({ success: true });
-  } catch (e) {
-    console.error(e);
-    res.status(500).json({ error: 'Failed to delete permanently' });
+    res.download(file.path, file.name);
+  } catch (error) {
+    console.error("Errore download:", error);
+    res.status(500).json({ error: error.message });
   }
 });
 
-// 7. GET Search
-app.get('/api/files/search', async (req, res) => {
+// 5. DELETE /api/files/:id - Elimina file o cartella
+app.delete('/api/files/:id', async (req, res) => {
   try {
-    const user = await getDemoUser();
-    const { q } = req.query;
-    if (!q) return res.json([]);
-    const files = await prisma.file.findMany({
-      where: {
-        userId: user.id,
-        isDeleted: false,
-        name: { contains: q }
-      },
-      orderBy: { updatedAt: 'desc' }
-    });
-    res.json(files);
-  } catch (e) {
-    console.error(e);
-    res.status(500).json({ error: 'Search failed' });
+    const fileId = req.params.id;
+
+    // Funzione ricorsiva per eliminare file e contenuti delle cartelle
+    const deleteRecursive = async (id) => {
+      const item = await prisma.file.findUnique({ where: { id }, include: { children: true } });
+      if (!item) return;
+
+      if (item.isFolder) {
+        for (const child of item.children) {
+          await deleteRecursive(child.id);
+        }
+      } else if (item.path && fs.existsSync(item.path)) {
+        try { fs.unlinkSync(item.path); } catch(e) {}
+      }
+
+      await prisma.file.delete({ where: { id } });
+    };
+
+    await deleteRecursive(fileId);
+    res.json({ success: true });
+  } catch (error) {
+    console.error("Errore delete:", error);
+    res.status(500).json({ error: error.message });
   }
 });
 
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`🚀 Server running on http://0.0.0.0:${PORT}`);
+app.listen(PORT, () => {
+  console.log(`🚀 Server OpenDrive avviato su http://localhost:${PORT}`);
 });

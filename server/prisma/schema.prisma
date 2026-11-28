@@ -1,6 +1,6 @@
 datasource db {
-  provider = "sqlite"
-  url      = "file:./dev.db"
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
 }
 
 generator client {
@@ -27,11 +27,6 @@ model File {
   children     File[]    @relation("FolderContents")
   userId       String
   user         User      @relation(fields: [userId], references: [id])
-  isDeleted    Boolean   @default(false)
-  isShared     Boolean   @default(false)
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
-
-  @@index([parentId])
-  @@index([userId])
 }
