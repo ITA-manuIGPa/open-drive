@@ -1,0 +1,47 @@
+name: Deploy Frontend a GitHub Pages
+
+on:
+  push:
+    branches: [ main ]
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      # 1. Scarica il repository principale
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 2. Imposta Node.js
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+          path: 'client'
+
+      # 3. Installa dipendenze
+      - name: Install dependencies
+        run: |
+          cd client
+          npm ci
+
+      # 4. Crea .env con la URL del backend
+      - name: Set environment variable
+        run: |
+          cd client
+          echo "VITE_API_URL=https://open-drive-koio.onrender.com/api" > .env
+
+      # 5. Costruisci l'app React
+      - name: Build
+        run: |
+          cd client
+          npm run build
+
+      # 6. Configura GitHub Pages nel repository separato
+      - name: Deploy to GitHub Pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./client/dist
+          keep_files: false
