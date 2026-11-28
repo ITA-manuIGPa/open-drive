@@ -1,0 +1,37 @@
+datasource db {
+  provider = "sqlite"
+  url      = "file:./dev.db"
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+model User {
+  id        String   @id @default(uuid())
+  email     String   @unique
+  name      String
+  files     File[]
+  createdAt DateTime @default(now())
+}
+
+model File {
+  id           String    @id @default(uuid())
+  name         String
+  isFolder     Boolean   @default(false)
+  mimeType     String?
+  size         Int?
+  path         String?
+  parentId     String?
+  parent       File?     @relation("FolderContents", fields: [parentId], references: [id], onDelete: Cascade)
+  children     File[]    @relation("FolderContents")
+  userId       String
+  user         User      @relation(fields: [userId], references: [id])
+  isDeleted    Boolean   @default(false)
+  isShared     Boolean   @default(false)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@index([parentId])
+  @@index([userId])
+}
