@@ -1,27 +1,69 @@
 import React, { useState, useEffect } from 'react';
-import { Routes, Route, useNavigate, useLocation } from 'react-router-dom';
-import { Grid, List, Upload, Folder } from 'lucide-react';
+import { useNavigate, useLocation } from 'react-router-dom';
+import { Grid, List, Upload, Folder, LogOut, User, Lock } from 'lucide-react';
 import Sidebar from './components/Sidebar';
 import FileGrid from './components/FileGrid';
+import Login from './components/Login';
+
+// API base URL from environment or default to relative for proxy/dev
+const API_BASE_URL = import.meta.env.VITE_API_URL || '';
+
+/** Helper: legge il token da localStorage (fallback per download cross-origin). */
+function getStoredToken() {
+  try { return localStorage.getItem('od_token'); } catch { return null; }
+}
+
+/** Header Authorization quando il cookie non viaggia (es. target="_blank"). */
+function authHeader() {
+  const token = getStoredToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
 
 export default function App() {
   const [currentPath, setCurrentPath] = useState('myDrive');
   const [viewMode, setViewMode] = useState('grid');
   const [files, setFiles] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [user, setUser] = useState(null); // null = non loggato, {name,email} = loggato
+  const [authLoading, setAuthLoading] = useState(true);
 
   const navigate = useNavigate();
   const location = useLocation();
 
+  // All'avvio: controlla se c'e' gia' una sessione valida (cookie + localStorage)
   useEffect(() => {
-    fetchFiles();
-  }, [currentPath]);
+    const initAuth = async () => {
+      try {
+        const res = await fetch(`${API_BASE_URL}/api/auth/me`, { credentials: 'include' });
+        if (res.ok) {
+          const data = await res.json();
+          setUser(data);
+        }
+      } catch {
+        // Nessuna sessione valida.
+      } finally {
+        setAuthLoading(false);
+      }
+    };
+    initAuth();
+  }, []);
+
+  useEffect(() => {
+    if (user) fetchFiles();
+  }, [currentPath, user]);
 
   const fetchFiles = async () => {
     setLoading(true);
     try {
       const parentId = currentPath === 'myDrive' ? null : currentPath;
-      const res = await fetch(`/api/files?parentId=${encodeURIComponent(parentId || '')}`);
+      const res = await fetch(
+        `${API_BASE_URL}/api/files?parentId=${encodeURIComponent(parentId || '')}`,
+        { credentials: 'include', headers: authHeader() }
+      );
+      if (res.status === 401) {
+        setUser(null); // sessione scaduta
+        return;
+      }
       const data = await res.json();
       setFiles(data);
     } catch (err) {
@@ -35,16 +77,20 @@ export default function App() {
     if (file.isFolder) {
       setCurrentPath(file.id);
     } else {
-      window.open(`/api/files/${file.id}/download`, '_blank');
+      // Download: in nuova scheda il cookie non viaggia sempre, usiamo query string
+      const token = getStoredToken();
+      const url = `${API_BASE_URL}/api/files/${file.id}/download${token ? `?token=${encodeURIComponent(token)}` : ''}`;
+      window.open(url, '_blank');
     }
   };
 
   const handleCreateFolder = async () => {
     const name = prompt('Inserisci il nome della nuova cartella:');
     if (!name) return;
-    await fetch('/api/folders', {
+    await fetch(`${API_BASE_URL}/api/folders`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeader() },
+      credentials: 'include',
       body: JSON.stringify({ name, parentId: currentPath === 'myDrive' ? null : currentPath })
     });
     fetchFiles();
@@ -57,13 +103,38 @@ export default function App() {
     formData.append('file', file);
     formData.append('parentId', currentPath === 'myDrive' ? '' : currentPath);
 
-    await fetch('/api/files/upload', {
+    await fetch(`${API_BASE_URL}/api/files/upload`, {
       method: 'POST',
+      credentials: 'include',
+      headers: authHeader(),
       body: formData
     });
     fetchFiles();
   };
 
+  const handleLogout = async () => {
+    await fetch(`${API_BASE_URL}/api/auth/logout`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: authHeader()
+    });
+    try { localStorage.removeItem('od_token'); } catch {}
+    setUser(null);
+  };
+
+  // Non loggato -> pagina di login (full screen, non l'app)
+  if (authLoading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-gray-50">
+        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600"></div>
+      </div>
+    );
+  }
+  if (!user) {
+    return <Login onLogin={setUser} />;
+  }
+
+  // Loggato -> app completa
   return (
     <div className="h-screen flex overflow-hidden bg-white">
       <Sidebar activePath={currentPath} onNavigate={setCurrentPath} />
@@ -109,11 +180,19 @@ export default function App() {
               <button onClick={handleCreateFolder} className="bg-gray-600 text-white px-4 py-2 rounded-lg hover:bg-gray-700">
                 + Nuova cartella
               </button>
+
+              <button onClick={handleLogout} className="bg-gray-100 text-gray-700 px-4 py-2 rounded-lg hover:bg-gray-200 flex items-center gap-2" title="Esci">
+                <LogOut className="w-4 h-4" />
+              </button>
             </div>
           </div>
 
-          <div className="text-sm text-gray-500">
-            {files.length} elementi • {files.filter(f => f.isFolder).length} cartelle
+          <div className="flex items-center justify-between text-sm text-gray-500">
+            <span>{files.length} elementi • {files.filter(f => f.isFolder).length} cartelle</span>
+            <span className="flex items-center gap-1">
+              <User className="w-4 h-4" />
+              {user.name}
+            </span>
           </div>
         </header>
 

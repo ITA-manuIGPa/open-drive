@@ -1,39 +1,120 @@
 import express from 'express';
 import cors from 'cors';
 import multer from 'multer';
-import path from 'path';
-import fs from 'fs';
 import { PrismaClient } from '@prisma/client';
+import { ensureBucket, putObject, createSignedUrl, removeObject, storageEnabled } from './storage.js';
+import {
+  authConfigured, checkCredentials, createToken, verifyToken, extractToken,
+  throttle, registerFailure, clearFailures, OWNER_EMAIL, OWNER_NAME,
+} from './auth.js';
 
 const prisma = new PrismaClient();
 const app = express();
 const PORT = process.env.PORT || 5000;
 
-app.use(cors());
+app.set('trust proxy', 1); // Render/Fly terminatese TLS: serve per l'IP reale
+
+const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
+app.use(cors({ origin: CORS_ORIGIN, credentials: true }));
 app.use(express.json());
 
-// Assicuriamoci che esista la cartella uploads
-const UPLOAD_DIR = path.join(process.cwd(), 'uploads');
-if (!fs.existsSync(UPLOAD_DIR)) {
-  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+// Multer tiene il file solo in memoria: viene poi spedito su storage cloud.
+// Nessun file su disco => nessun dato effimero perso al riavvio del server.
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 1024 * 1024 * 1024 } });
+
+const storageKey = (id, name) => `${id}/${name}`;
+
+// In produzione il sito vive su GitHub Pages (https) e il server altrove: sono
+// due domini diversi, quindi il cookie DEVE essere SameSite=None + Secure.
+// In locale (http://localhost) lo stesso cookie verrebbe rifiutato dal browser,
+// percio' li spengo solo quando non c'e' HTTPS.
+const cookieOpts = (maxAgeMs, isSecure = true) => ({
+  httpOnly: true,
+  sameSite: isSecure ? 'none' : 'lax',
+  secure: isSecure,
+  maxAge: maxAgeMs,
+  path: '/',
+});
+
+function readToken(req) {
+  return extractToken(req);
 }
 
-const upload = multer({ dest: UPLOAD_DIR });
+// ---------------------------------------------------------------------------
+// API DI AUTENTICAZIONE
+// ---------------------------------------------------------------------------
 
-// Middleware per creare un utente di default se non esiste
-app.use(async (req, res, next) => {
+// 0a. POST /api/auth/login - L'unico modo per entrare. Solo il proprietario.
+app.post('/api/auth/login', (req, res) => {
+  const ip = req.ip || 'sconosciuto';
+  const gate = throttle(ip);
+
+  if (gate.blocked) {
+    const minuti = Math.ceil(gate.retryInMs / 60000);
+    return res.status(429).json({ error: `Troppi tentativi. Riprova tra ${minuti} minuti.` });
+  }
+
+  if (!authConfigured) {
+    return res.status(503).json({ error: "Accesso non configurato sul server (AUTH_EMAIL / AUTH_PASSWORD mancanti)." });
+  }
+
+  const { email, password } = req.body || {};
+  if (!checkCredentials(email, password)) {
+    registerFailure(ip);
+    // Messaggio volutamente identico per email e password errate.
+    return res.status(401).json({ error: "Email o password non validi." });
+  }
+
+  clearFailures(ip);
+  const token = createToken();
+  // Il browser inviera' il cookie anche in cross-site: niente token nel JS.
+  res.cookie('od_token', token, cookieOpts(1000 * 60 * 60 * 24 * 30, req.secure));
+  // Il token viene restituito anche nel body: serve al client per firmare le
+  // richieste quando il cookie non puo' viaggiare (es. download via query).
+  res.json({ token, name: OWNER_NAME(), email: OWNER_EMAIL() });
+});
+
+// 0b. POST /api/auth/logout
+app.post('/api/auth/logout', (req, res) => {
+  res.clearCookie('od_token', cookieOpts(0, req.secure));
+  res.json({ success: true });
+});
+
+// 0c. GET /api/auth/me - Il client lo usa all'avvio per capire se e' gia' dentro.
+app.get('/api/auth/me', (req, res) => {
+  const session = verifyToken(readToken(req));
+  if (!session) return res.status(401).json({ error: "Non autenticato" });
+  res.json({ name: session.name, email: session.email });
+});
+
+// ---------------------------------------------------------------------------
+// CANCELLLO: tutto cio' che segue richiede un login valido.
+// ---------------------------------------------------------------------------
+app.use('/api', (req, res, next) => {
+  if (req.path.startsWith('/auth/')) return next();
+
+  const session = verifyToken(readToken(req));
+  if (!session) {
+    return res.status(401).json({ error: "Accesso richiesto: effettua il login." });
+  }
+  req.session = session;
+  next();
+});
+
+// Associa la sessione al record utente nel DB (creato al primo bisogno).
+app.use('/api', async (req, res, next) => {
   try {
-    let user = await prisma.user.findFirst();
+    let user = await prisma.user.findUnique({ where: { email: req.session.email } });
     if (!user) {
       user = await prisma.user.create({
-        data: { email: 'user@opendrive.com', name: 'Utente Principale' }
+        data: { email: req.session.email, name: req.session.name }
       });
     }
     req.userId = user.id;
     next();
   } catch (err) {
-    console.error("Errore utente default:", err);
-    next();
+    console.error("Errore caricamento utente:", err);
+    res.status(503).json({ error: "Database non raggiungibile. Controlla DATABASE_URL." });
   }
 });
 
@@ -45,7 +126,8 @@ app.get('/api/files', async (req, res) => {
     let where = { userId: req.userId };
 
     if (search) {
-      where.name = { contains: search }; // SQLite è case-insensitive di default su LIKE
+      // Postgres distingue maiuscole/minuscole: serve mode:'insensitive'.
+      where.name = { contains: search, mode: 'insensitive' };
     } else if (parentId === 'null' || parentId === '' || parentId === undefined) {
       where.parentId = null;
     } else {
@@ -86,25 +168,37 @@ app.post('/api/folders', async (req, res) => {
   }
 });
 
-// 3. POST /api/files/upload - Carica un file
+// 3. POST /api/files/upload - Carica un file su Supabase Storage
 app.post('/api/files/upload', upload.single('file'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: "Nessun file caricato" });
+    if (!storageEnabled) {
+      return res.status(500).json({ error: "Storage non configurato: impostare SUPABASE_URL e SUPABASE_SERVICE_ROLE_KEY" });
+    }
 
     const { parentId } = req.body;
-    const { originalname, mimetype, size, path: filePath } = req.file;
+    const { originalname, mimetype, size, buffer } = req.file;
 
+    // Creiamo prima il record per avere l'ID, poi carichiamo il binario.
     const newFile = await prisma.file.create({
       data: {
         name: originalname,
         isFolder: false,
         mimeType: mimetype,
         size: size,
-        path: filePath,
+        path: null,
         parentId: parentId && parentId !== 'null' && parentId !== '' ? parentId : null,
         userId: req.userId
       }
     });
+
+    try {
+      newFile.path = await putObject(storageKey(newFile.id, originalname), buffer, mimetype);
+      await prisma.file.update({ where: { id: newFile.id }, data: { path: newFile.path } });
+    } catch (storageError) {
+      await prisma.file.delete({ where: { id: newFile.id } });
+      throw storageError;
+    }
 
     res.json(newFile);
   } catch (error) {
@@ -113,39 +207,42 @@ app.post('/api/files/upload', upload.single('file'), async (req, res) => {
   }
 });
 
-// 4. GET /api/files/:id/download - Scarica il file
+// 4. GET /api/files/:id/download - Redirect a un URL firmato dello storage
+//    Il middleware di autenticazione copre anche questa rotta: se non sei
+//    dentro, non arrivi fin qui.
 app.get('/api/files/:id/download', async (req, res) => {
   try {
     const file = await prisma.file.findUnique({ where: { id: req.params.id } });
-    if (!file || file.isFolder) return res.status(404).json({ error: "File non trovato" });
-
-    if (!fs.existsSync(file.path)) {
-      return res.status(404).json({ error: "File fisico non trovato sul server" });
+    // Filtriamo per userId: un ID altrui non deve essere scaricabile.
+    if (!file || file.isFolder || file.userId !== req.userId) {
+      return res.status(404).json({ error: "File non trovato" });
     }
+    if (!file.path) return res.status(404).json({ error: "Il file non ha un contenuto salvato" });
 
-    res.download(file.path, file.name);
+    const url = await createSignedUrl(file.path, 120);
+    return res.redirect(url);
   } catch (error) {
     console.error("Errore download:", error);
     res.status(500).json({ error: error.message });
   }
 });
 
-// 5. DELETE /api/files/:id - Elimina file o cartella
+// 5. DELETE /api/files/:id - Elimina file o cartella (con cleanup storage)
 app.delete('/api/files/:id', async (req, res) => {
   try {
     const fileId = req.params.id;
 
-    // Funzione ricorsiva per eliminare file e contenuti delle cartelle
     const deleteRecursive = async (id) => {
       const item = await prisma.file.findUnique({ where: { id }, include: { children: true } });
-      if (!item) return;
+      // Proteggiamo anche dai ID che non appartengono all'utente loggato.
+      if (!item || item.userId !== req.userId) return;
 
       if (item.isFolder) {
         for (const child of item.children) {
           await deleteRecursive(child.id);
         }
-      } else if (item.path && fs.existsSync(item.path)) {
-        try { fs.unlinkSync(item.path); } catch(e) {}
+      } else if (item.path) {
+        await removeObject(item.path).catch(err => console.error("Errore storage delete:", err));
       }
 
       await prisma.file.delete({ where: { id } });

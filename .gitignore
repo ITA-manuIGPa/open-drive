@@ -1,3 +1,7 @@
 PortableGit/
 node_modules/
 *.log
+.neon
+.env
+server/.env
+client/.env
